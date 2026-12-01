@@ -34,6 +34,8 @@ class PhrasesViewModel(app: Application) : AndroidViewModel(app) {
         val isPhrase: Boolean,
         /** Epoch millis; 0 for entries older than the timestamp column. */
         val addedAt: Long,
+        /** A dictionary word deleted from the suggestions — offered for restoring. */
+        val isHidden: Boolean = false,
     )
 
     /** How the list is ordered. [NEWEST] is the default: what you just taught it is on top. */
@@ -93,7 +95,16 @@ class PhrasesViewModel(app: Application) : AndroidViewModel(app) {
         val words = dict.novelWords()
             .filter { it.word !in seen }
             .map { toRow(it, isPhrase = false) }
-        rows.value = phrases + words
+        val hidden = dict.hidden().map { PhraseRow(it, Keypad.encodeExtended(it), 0, false, 0L, isHidden = true) }
+        rows.value = phrases + words + hidden
+    }
+
+    /** Bring a deleted dictionary word back into the suggestions. */
+    fun restore(text: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { engine?.userDictionary?.restore(text) }
+            refresh()
+        }
     }
 
     fun setSort(sort: Sort) { _sort.value = sort }

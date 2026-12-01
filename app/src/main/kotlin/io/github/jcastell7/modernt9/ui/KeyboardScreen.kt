@@ -41,6 +41,9 @@ fun KeyboardScreen(
     stripLetters: List<String>,
     clips: List<String>,
     selecting: Boolean,
+    numericField: Boolean,
+    /** A suggestion awaiting confirmation to be deleted from the dictionary. */
+    pendingDelete: String?,
     onAction: (KeyAction) -> Unit,
     onLongPressKey: (List<String>) -> Unit,
     onDismissLongPress: () -> Unit,
@@ -82,6 +85,7 @@ fun KeyboardScreen(
                     shiftState = shiftState,
                     languageTag = languageTag,
                     predictionOn = predictionOn,
+                    numericField = numericField,
                     stripLetters = stripLetters,
                     // The character the composing word has where the strip applies —
                     // just before the caret.
@@ -111,6 +115,25 @@ fun KeyboardScreen(
             LongPressPopup(
                 options = longPressOptions,
                 onPick = { onAction(KeyAction.Literal(it)); onDismissLongPress() },
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
+
+        if (pendingDelete != null) {
+            // Same pattern as the long-press panel: a scrim over the keyboard, so a touch
+            // anywhere except "Accept" cancels and nothing is removed.
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .background(T9Theme.background.copy(alpha = 0.6f))
+                    .pointerInput(pendingDelete) {
+                        detectTapGestures { onAction(KeyAction.CancelDelete) }
+                    },
+            )
+            DeleteWordPrompt(
+                word = pendingDelete,
+                onConfirm = { onAction(KeyAction.ConfirmDelete(pendingDelete)) },
+                onCancel = { onAction(KeyAction.CancelDelete) },
                 modifier = Modifier.align(Alignment.TopCenter),
             )
         }

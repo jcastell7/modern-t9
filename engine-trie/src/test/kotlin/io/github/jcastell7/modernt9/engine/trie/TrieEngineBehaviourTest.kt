@@ -177,7 +177,7 @@ class TrieEngineBehaviourTest {
 
     @Test fun `learning lower-cases but keeps accents`() {
         val e = engine()
-        repeat(10) { e.learn("CAFÉ") }
+        e.userDictionary.add("CAFÉ")
         // The accented spelling is what gets stored, so it can be offered back correctly.
         assertTrue(e.userDictionary.contains("café"))
         assertTrue(e.userDictionary.entries().any { it.word == "café" })

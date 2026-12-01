@@ -61,8 +61,8 @@ class SymbolKeyAndNewWordTest {
         assertNull("with no phrase match the key must fall back to literal @", e.onSymbolKey())
     }
 
-    @Test fun `symbol key on an empty composition returns null`() {
-        assertNull(engine().onSymbolKey())
+    @Test fun `symbol key on an empty composition starts an at-sign token`() {
+        assertEquals("@", engine().onSymbolKey()?.composing)
     }
 
     @Test fun `symbol key does not consume the digit when it fails`() {
@@ -92,10 +92,16 @@ class SymbolKeyAndNewWordTest {
         assertTrue(e.isKnown("user@mail.com"))
     }
 
-    @Test fun `a learned word becomes known`() {
+    @Test fun `committing an unknown word does not make it known`() {
+        val e = engine()
+        repeat(3) { e.learn("zzzqqq") }
+        assertFalse("only the save offer may add it", e.isKnown("zzzqqq"))
+    }
+
+    @Test fun `a saved word becomes known`() {
         val e = engine()
         assertFalse(e.isKnown("zzzqqq"))
-        repeat(3) { e.learn("zzzqqq") }
+        e.userDictionary.add("zzzqqq")
         assertTrue(e.isKnown("zzzqqq"))
     }
 

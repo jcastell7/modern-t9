@@ -46,6 +46,9 @@ fun SymbolLayer(
                             labelSize = 21,
                             onClick = { onAction(KeyAction.Literal(key.label)) },
                             onLongPress = { onLongPressKey(LongPressAlternates.forSymbol(key)) },
+                            // A flick types the corner glyph, as on the letter keys; a key
+                            // without one types itself, so a flick is never lost.
+                            onSwipeDown = { onAction(KeyAction.Literal(key.sub ?: key.label)) },
                         )
                     }
                     // The last row is short; backspace fills the gap, as in the reference.

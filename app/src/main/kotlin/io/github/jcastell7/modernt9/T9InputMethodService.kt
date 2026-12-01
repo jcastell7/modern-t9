@@ -78,8 +78,35 @@ class T9InputMethodService :
     private var resizing by mutableStateOf(false)
     private var clips by mutableStateOf(emptyList<String>())
 
-    /** Stops the word we have just committed being immediately re-opened for editing. */
-    private var justCommitted = false
+    /** Mirrors our own edits, so late selection reports are not mistaken for caret moves. */
+    private val tracker = SelectionTracker()
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** A number-only field: keys type their digit directly, with no prediction. */
+    private var numericField by mutableStateOf(false)
+
+    /** May the current field learn and offer to save words? Not in passwords or incognito. */
+    private var fieldLearns = true
+
+    /**
+     * The case of a word re-opened for editing, so typing into "Hello" keeps it capitalised
+     * and typing into "hello" is never capitalised by a shift armed for something else.
+     * Null when the composition is a new word, which follows [shiftState].
+     */
+    private var resumedCase: ShiftState? = null
+
+    /**
+     * The space prediction added after a word: where the caret was right after it, the
+     * tracker generation at that moment, and the word's last character. A closing mark
+     * typed next swallows that space. Known from our own commit rather than read back,
+     * because an editor may not have applied the commit yet when the mark arrives.
+     */
+    private var autoSpaceAt = -1
+    private var autoSpaceGeneration = -1
+    private var autoSpaceAfter: Char? = null
+
+    /** A candidate long-pressed in the strip, awaiting confirmation to delete it. */
+    private var pendingDelete by mutableStateOf<String?>(null)
 
     /** Select mode in the editing pane: arrow keys extend a selection while on. */
     private var selecting by mutableStateOf(false)
@@ -166,6 +193,8 @@ class T9InputMethodService :
                     stripLetters = stripLetters,
                     clips = clips,
                     selecting = selecting,
+                    numericField = numericField,
+                    pendingDelete = pendingDelete,
                     onAction = ::handleAction,
                     onLongPressKey = { longPressOptions = it },
                     onDismissLongPress = { longPressOptions = emptyList() },
@@ -216,12 +245,17 @@ class T9InputMethodService :
         super.onStartInput(info, restarting)
         DebugLog.i("ime", "onStartInput ${info?.packageName} type=${fieldTypeFor(info?.inputType ?: 0)} " +
             "restarting=$restarting prediction=$predictionOn")
-        // A commit made while prediction was off never had its selection update seen
-        // (those are ignored in ABC mode), so the flag would otherwise stay armed and
-        // swallow the next real caret move.
-        justCommitted = false
+        tracker.reset(info?.initialSelStart ?: -1, info?.initialSelEnd ?: -1)
         selecting = false
         selectionAnchor = -1
+        resumedCase = null
+        pendingDelete = null
+        val type = info?.inputType ?: 0
+        val klass = type and android.text.InputType.TYPE_MASK_CLASS
+        numericField = fieldTypeFor(type).let { it == FieldType.NUMBER || it == FieldType.PHONE } ||
+            klass == android.text.InputType.TYPE_CLASS_DATETIME
+        fieldLearns = fieldTypeFor(type) != FieldType.PASSWORD && fieldTypeFor(type) != FieldType.NUMBER &&
+            !isIncognito(info?.imeOptions ?: 0)
         val engine = engine ?: return
         engine.startSession(
             EditorContext(
@@ -277,12 +311,25 @@ class T9InputMethodService :
         val engine = engine ?: return
         val ic = currentInputConnection ?: return
 
+        val verdict = tracker.classify(oldSelStart, oldSelEnd, newSelStart, newSelEnd)
+        tracker.reported(newSelStart, newSelEnd, candidatesStart)
+        when (verdict) {
+            // The editor has caught up with our own edit: nothing happened.
+            SelectionTracker.Update.EXPECTED -> return
+            // A late report of an edit already superseded. Acting on it re-opened the word
+            // at a stale offset — the caret jumped to the end and pinned letters were lost.
+            SelectionTracker.Update.BELATED -> { scheduleResync(); return }
+            SelectionTracker.Update.MOVED -> tracker.adopt(newSelStart, newSelEnd, candidatesStart)
+        }
+
         if (newSelStart != newSelEnd) {
             // A selection, not a caret. Whatever word was open for editing is closed:
             // the next key must act on the selection, not on the composition.
             if (!composition.isEmpty) {
                 ic.finishComposingText()
+                tracker.finishComposing()
                 composition = engine.reset()
+                resumedCase = null
                 stripLetters = emptyList()
             }
             return
@@ -290,9 +337,7 @@ class T9InputMethodService :
 
         // With prediction off, placing the caret in a word must not hand it to the
         // predictor. ABC mode edits letter by letter, exactly where the caret is.
-        if (!predictionOn) return
-
-        if (justCommitted) { justCommitted = false; return }
+        if (!predictionOn || numericField) return
 
         val before = ic.getTextBeforeCursor(CONTEXT_CHARS, 0)?.toString().orEmpty()
         val after = ic.getTextAfterCursor(CONTEXT_CHARS, 0)?.toString().orEmpty()
@@ -322,18 +367,60 @@ class T9InputMethodService :
             // whatever the caret landed in. Without this, moving from one word to
             // another kept the first word's candidates on screen.
             ic.finishComposingText()
+            tracker.finishComposing()
             composition = engine.reset()
+            resumedCase = null
             stripLetters = emptyList()
         }
 
         if (word.length < MIN_EDITABLE_WORD) return
 
         // left.length is where the caret sits inside the word.
-        val resumed = engine.resumeEditing(word, left.length) ?: return
-        ic.setComposingRegion(newSelStart - left.length, newSelStart + right.length)
+        reopen(word, left.length, newSelStart)
+    }
+
+    /**
+     * Make [word] — which sits around the caret at [caret], [offset] characters into it —
+     * the composing region, so the engine edits it in place.
+     */
+    private fun reopen(word: String, offset: Int, caret: Int): Boolean {
+        val engine = engine ?: return false
+        val ic = currentInputConnection ?: return false
+        val resumed = engine.resumeEditing(word, offset) ?: return false
+        ic.setComposingRegion(caret - offset, caret - offset + word.length)
+        tracker.setComposingRegion(caret - offset)
         composition = resumed
+        resumedCase = caseOf(word)
         newWord = null
         stripLetters = engine.lastKeyLetters()
+        return true
+    }
+
+    /** The shift that reproduces [word]'s capitalisation when it is re-typed. */
+    private fun caseOf(word: String): ShiftState {
+        val letters = word.filter { it.isLetter() }
+        return when {
+            letters.length > 1 && letters.all { it.isUpperCase() } -> ShiftState.LOCK
+            letters.firstOrNull()?.isUpperCase() == true -> ShiftState.ONCE
+            else -> ShiftState.OFF
+        }
+    }
+
+    /**
+     * After a belated report, if nothing else happens the editor is presumably settled —
+     * adopt its last report, so a mismatch (an emoji deleted as two characters, an app
+     * that edits its own text) cannot leave the tracker wrong for good.
+     */
+    private fun scheduleResync() {
+        val generation = tracker.generation
+        handler.removeCallbacksAndMessages(RESYNC)
+        handler.postAtTime({
+            // Only if we have not edited since, and the editor's latest report still
+            // disagrees with what we expect.
+            if (tracker.generation == generation && tracker.resyncToLatestReport()) {
+                DebugLog.w("sel", "resynced to ${tracker.selStart},${tracker.selEnd}")
+            }
+        }, RESYNC, android.os.SystemClock.uptimeMillis() + RESYNC_DELAY_MS)
     }
 
     override fun onFinishInput() {
@@ -362,9 +449,19 @@ class T9InputMethodService :
 
     private fun handleAction(action: KeyAction) {
         val engine = engine ?: run {
+            // Backspace needs no dictionary, and queueing it is what used to go wrong: a
+            // held backspace filled the queue with repeats and the keys typed after it
+            // were dropped. It cancels the last key still waiting, or else acts on the
+            // text straight away — nothing can be composed before the engine exists.
+            if (action == KeyAction.Backspace) {
+                val last = pendingActions.lastOrNull()
+                if (last != null) pendingActions.removeLast() else deleteWhileLoading()
+                DebugLog.i("ime", "engine loading: backspace ${if (last != null) "cancelled a queued key" else "deleted"}")
+                return
+            }
             // Not ready yet — remember it rather than dropping it.
             if (pendingActions.size < MAX_PENDING) pendingActions.addLast(action)
-            DebugLog.w("ime", "engine not ready, queued ${action.name()} (${pendingActions.size})")
+            else DebugLog.w("ime", "engine not ready and queue full, dropped ${action.name()}")
             return
         }
         // A throwing handler must not take the keyboard down with it — log, recover.
@@ -375,6 +472,7 @@ class T9InputMethodService :
         when (action) {
             is KeyAction.Digit -> {
                 finishPunctuation()
+                if (numericField) { insertLiteral(action.digit.toString()); return }
                 if (!predictionOn) { multiTapDigit(action.digit); return }
                 composition = engine.onDigit(action.digit)
                 newWord = null
@@ -382,12 +480,30 @@ class T9InputMethodService :
                 showComposing()
             }
 
+            // A downward flick: the digit itself. While predicting it joins the composition,
+            // so numbers and mixed tokens ("2fa", "hello2") are matched against saved
+            // phrases by the keys pressed, and offered for saving like any new word.
+            is KeyAction.LiteralDigit -> {
+                finishPunctuation()
+                val composed = if (predictionOn && !numericField) engine.onLiteralDigit(action.digit) else null
+                if (composed == null) { insertLiteral(action.digit.toString()); return }
+                settleMultiTap()
+                composition = composed
+                newWord = null
+                stripLetters = engine.lastKeyLetters()
+                showComposing()
+            }
+
             // The @ key: continue a saved phrase if one matches, else insert "@".
             KeyAction.SymbolDigit -> {
+                if (numericField) { insertLiteral("1"); return }
+                if (!predictionOn) { insertLiteral("@"); return }
+                finishPunctuation()
                 val extended = engine.onSymbolKey()
                 if (extended != null) {
                     composition = extended
                     newWord = null
+                    stripLetters = engine.lastKeyLetters()
                     showComposing()
                 } else {
                     insertLiteral("@")
@@ -397,6 +513,26 @@ class T9InputMethodService :
             is KeyAction.Literal -> insertLiteral(action.text)
 
             is KeyAction.LockLetter -> {
+                // "#" and "+" from the idle strip start a token, like "@" does, so saved
+                // hashtags and phone numbers come up from the keys that follow.
+                if (composition.isEmpty && predictionOn && !numericField &&
+                    action.letter in TOKEN_STARTERS
+                ) {
+                    finishPunctuation()
+                    settleMultiTap()
+                    val started = engine.startWithSymbol(action.letter.first())
+                    if (started != null) {
+                        composition = started
+                        newWord = null
+                        stripLetters = engine.lastKeyLetters()
+                        showComposing()
+                        return
+                    }
+                }
+                // While composing, a strip showing symbols (the key at the caret has no
+                // letters — a lone "#" or "@") is offering symbols to type, not letters
+                // to pin.
+                if (!composition.isEmpty && stripLetters.isEmpty()) { insertLiteral(action.letter); return }
                 // Choosing from the left strip says which letter that key meant — it
                 // must not be appended to the end of the word.
                 val updated = engine.lockLetter(action.letter)
@@ -410,9 +546,25 @@ class T9InputMethodService :
 
             is KeyAction.SelectCandidate -> {
                 val text = engine.selectCandidate(action.index) ?: return
-                commit(applyShift(text), addSpace = true)
+                commit(applyShift(text, composingShift()), addSpace = true)
                 // Choosing a word settles it: the strip goes quiet until you type again.
                 nextWords = emptyList()
+                newWord = offerFor(text)
+            }
+
+            is KeyAction.RequestDelete -> pendingDelete = action.text
+            KeyAction.CancelDelete -> pendingDelete = null
+            is KeyAction.ConfirmDelete -> {
+                pendingDelete = null
+                val removed = engine.userDictionary.delete(action.text)
+                DebugLog.i("dict", "delete from strip: ${if (removed) "removed" else "nothing to remove"}")
+                if (!composition.isEmpty) {
+                    composition = engine.composition()
+                    stripLetters = engine.lastKeyLetters()
+                    showComposing()
+                } else {
+                    nextWords = engine.predictNextWord()
+                }
             }
 
             is KeyAction.NextWord -> {
@@ -422,63 +574,93 @@ class T9InputMethodService :
             }
 
             KeyAction.Space -> {
+                // In a number field the space bar is the 0 key.
+                if (numericField) { insertLiteral("0"); return }
                 finishPunctuation()
                 settleMultiTap()
                 val wasComposing = !composition.isEmpty
-                if (wasComposing) {
-                    engine.commitInline()?.let { commit(applyShift(it)) }
+                // A word edited in the middle may already have its space after it; then
+                // space accepts the word and steps over that space instead of doubling it.
+                // Read before committing, and only from an editor that has caught up.
+                val tail = composition.composing.length - composition.cursor
+                val spaceFollows = wasComposing && tracker.isSettled && currentInputConnection
+                    ?.getTextAfterCursor(tail + 1, 0)?.getOrNull(tail)?.isWhitespace() == true
+                val committed = if (wasComposing) {
+                    engine.commitInline()?.let { applyShift(it, composingShift()) }?.also { commit(it) }
+                } else null
+                if (spaceFollows && tracker.isKnown) {
+                    val past = tracker.selStart + 1
+                    currentInputConnection?.setSelection(past, past)
+                    tracker.select(past, past)
+                } else {
+                    commitToEditor(" ")
                 }
-                currentInputConnection?.commitText(" ", 1)
+                if (committed != null) markAutoSpace(committed)
                 clearComposingState()
-                // Finishing a word dismisses the offer. Pressing space again with the
-                // cursor already after a word re-offers it, which is how you go back and
-                // save something you skipped.
-                newWord = if (wasComposing) null else unknownWordBeforeCursor()
+                // A word the keyboard does not know is offered for saving — the only way
+                // a new word enters the dictionary. Pressing space again later re-offers
+                // it, which is how you go back and save something you skipped.
+                newWord = if (committed != null) offerFor(committed) else unknownWordBeforeCursor()
                 // First space after a word offers what might come next; a second space
                 // means the user is not interested, so the strip clears.
                 nextWords = if (wasComposing) engine.predictNextWord() else emptyList()
             }
 
             KeyAction.Backspace -> {
+                // Deleting cancels a temporary capital — one tap of shift, or the one a
+                // full stop arms. Deleting a mistyped "." must not capitalise what follows.
+                if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
+                newWord = null
                 // With text selected, backspace deletes the selection — nothing else.
                 if (currentInputConnection?.getSelectedText(0)?.isNotEmpty() == true) {
                     settleMultiTap()
                     finishPunctuation()
-                    currentInputConnection?.commitText("", 1)
+                    commitToEditor("")
                     clearComposingState()
                     nextWords = emptyList()
                     return
                 }
                 if (multiTap.pending != null) {
                     settleMultiTap()
-                    currentInputConnection?.deleteSurroundingText(1, 0)
+                    deleteBeforeCaret()
                     return
                 }
                 if (punctuation.isActive) {
                     finishPunctuation()
                     currentInputConnection?.finishComposingText()
-                    currentInputConnection?.deleteSurroundingText(1, 0)
+                    tracker.finishComposing()
+                    deleteBeforeCaret()
                     return
                 }
                 // Deleting is never a request for what might come next: the offers
                 // for the previous word must not reappear as this one is erased.
                 nextWords = emptyList()
                 if (composition.isEmpty) {
-                    currentInputConnection?.deleteSurroundingText(1, 0)
+                    // Read before deleting, and only when the editor has applied all our
+                    // edits — text read straight after an edit may still be the old text.
+                    val ic = currentInputConnection
+                    val settled = tracker.isSettled && predictionOn && !numericField
+                    val before = if (settled) ic?.getTextBeforeCursor(CONTEXT_CHARS, 0)?.toString() else null
+                    val after = if (settled) ic?.getTextAfterCursor(1, 0)?.toString() else null
+                    deleteBeforeCaret()
+                    // Back at the end of a word: re-open it, so typing continues that word
+                    // (and its alternatives show) instead of starting a new one against it.
+                    if (before != null && after != null) reopenWordBeforeCaret(before.dropLast(1), after)
                 } else {
                     composition = engine.onBackspace()
-                    newWord = null
                     stripLetters = engine.lastKeyLetters()
                     // The last key gone: the composing text must go with it.
                     // finishComposingText() alone would *keep* that letter in the
                     // editor as ordinary text.
-                    if (composition.isEmpty) currentInputConnection?.commitText("", 1)
+                    if (composition.isEmpty) { commitToEditor(""); resumedCase = null }
                     showComposing()
                 }
             }
 
             KeyAction.Shift -> {
                 shiftState = shiftState.next()
+                // An explicit shift overrides the case a re-opened word came with.
+                resumedCase = null
                 // Re-render so the change is visible on the word in progress: one tap
                 // capitalises its first letter, a second upper-cases the whole word.
                 if (!composition.isEmpty) showComposing()
@@ -486,8 +668,9 @@ class T9InputMethodService :
 
             KeyAction.Enter -> {
                 if (!composition.isEmpty) {
-                    engine.commitInline()?.let { commit(applyShift(it)) }
+                    engine.commitInline()?.let { commit(applyShift(it, composingShift())) }
                 } else {
+                    tracker.unknown()
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
                 }
             }
@@ -497,7 +680,9 @@ class T9InputMethodService :
                 DebugLog.i("ime", "prediction ${if (predictionOn) "on" else "off"}")
                 // Leaving either mode must not strand a half-finished word.
                 settleMultiTap()
-                if (!composition.isEmpty) engine.commitInline()?.let { commit(applyShift(it)) }
+                // Accepted where it stands: with the caret inside a word, committing it
+                // would move the caret to the end of the word.
+                acceptCompositionInPlace()
                 clearComposingState()
                 nextWords = emptyList()
             }
@@ -538,6 +723,7 @@ class T9InputMethodService :
                         punctuation.configure(fieldTypeFor(currentInputEditorInfo?.inputType ?: 0), next)
                         finishPunctuation()
                         currentInputConnection?.finishComposingText()
+                        tracker.finishComposing()
                         clearComposingState()
                         nextWords = engine.predictNextWord()
                     }
@@ -564,13 +750,14 @@ class T9InputMethodService :
             // ---- editing pane ----
             is KeyAction.Cursor ->
                 if (selecting) extendSelection(action.dx, action.dy) else moveCursor(action.dx, action.dy)
-            KeyAction.SelectAll -> currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+            KeyAction.SelectAll -> { tracker.unknown(); currentInputConnection?.performContextMenuAction(android.R.id.selectAll) }
             KeyAction.Copy -> currentInputConnection?.performContextMenuAction(android.R.id.copy)
-            KeyAction.Cut -> currentInputConnection?.performContextMenuAction(android.R.id.cut)
-            KeyAction.Paste -> currentInputConnection?.performContextMenuAction(android.R.id.paste)
+            KeyAction.Cut -> { tracker.unknown(); currentInputConnection?.performContextMenuAction(android.R.id.cut) }
+            KeyAction.Paste -> { tracker.unknown(); currentInputConnection?.performContextMenuAction(android.R.id.paste) }
             // A bare KEYCODE_Z types the letter "z". Undo is the editor's own action
             // where it has one (TextView, API 23+), else Ctrl+Z.
             KeyAction.Undo -> {
+                tracker.unknown()
                 val ic = currentInputConnection
                 if (ic == null || !ic.performContextMenuAction(android.R.id.undo)) {
                     sendKeyWithMeta(KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
@@ -602,6 +789,13 @@ class T9InputMethodService :
         }
     }
 
+    /** Backspace before the engine has loaded: delete the selection, or one character. */
+    private fun deleteWhileLoading() {
+        if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
+        val ic = currentInputConnection ?: return
+        if (ic.getSelectedText(0)?.isNotEmpty() == true) commitToEditor("") else deleteBeforeCaret()
+    }
+
     /**
      * Letter-at-a-time entry for ABC mode.
      *
@@ -620,6 +814,7 @@ class T9InputMethodService :
         }
         val result = multiTap.tap(digit, letters, now)
         ic.setComposingText(applyShift(result.letter, multiTapShift ?: shiftState), 1)
+        tracker.setComposing(1, 1)
         composition = Composition.Empty
         nextWords = emptyList()
     }
@@ -633,6 +828,7 @@ class T9InputMethodService :
         multiTapShift = null
         if (multiTap.pending == null) return
         currentInputConnection?.finishComposingText()
+        tracker.finishComposing()
         multiTap.finish()
     }
 
@@ -641,37 +837,115 @@ class T9InputMethodService :
         val engine = engine ?: return
         finishPunctuation()
         settleMultiTap()
-        if (!composition.isEmpty) {
-            engine.commitInline()?.let {
-                currentInputConnection?.commitText(applyShift(it), 1)
-                if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
-            }
-        }
+        // The character the mark will follow, when we know it from our own commit.
+        // Accepted in place, so a symbol typed with the caret inside a word goes at the
+        // caret rather than after the word.
+        var previous: Char? = acceptCompositionInPlace()
         val ic = currentInputConnection
+        // Is the caret inside a word? Then a mark is part of that word ("e.g", "he.llo"):
+        // no space is added after it and it does not start a sentence.
+        val wordFollows = ic?.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true
         // A letter picked from the long-press panel is typed like any other letter:
         // it takes the shift state, and spends shift-once.
         val text = if (raw.any { it.isLetter() }) applyShift(raw).also {
             if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
         } else raw
-        if (predictionOn && text in Punctuation.CLOSING) {
+        if (predictionOn && !numericField && text in Punctuation.CLOSING) {
             // Prediction leaves a space after every accepted word. A closing mark must
             // attach to that word, so the space is swallowed, the mark inserted, and a
             // space put back after it for the next word.
-            if (precededByAutoSpace()) ic?.deleteSurroundingText(1, 0)
-            ic?.commitText(text, 1)
-            if (!nextCharIsSeparator()) ic?.commitText(" ", 1)
+            if (previous == null && hasAutoSpace()) {
+                deleteBeforeCaret()
+                previous = autoSpaceAfter
+            } else if (previous == null && !tracker.isKnown && precededByAutoSpace()) {
+                deleteBeforeCaret()
+            }
+            // Only after a word, though: "3.14", "1,000" and "12:30" take no space.
+            val afterLetter = (previous ?: ic?.getTextBeforeCursor(1, 0)?.firstOrNull())?.isLetter() == true
+            commitToEditor(text)
+            // ...and only at the end of a word: a mark typed inside one ("e.g", a caret
+            // placed mid-word) must not split it with a space.
+            if (afterLetter && !wordFollows && !nextCharIsSeparator()) commitToEditor(" ")
         } else {
             // ABC mode has no automatic spaces, so there is nothing to swallow: the
             // character goes exactly where the caret is.
-            ic?.commitText(text, 1)
+            commitToEditor(text)
         }
         composition = Composition.Empty
         stripLetters = emptyList()
-        if (text in Punctuation.SENTENCE_ENDING && shiftState == ShiftState.OFF) {
+        if (!numericField && !wordFollows && text in Punctuation.SENTENCE_ENDING && shiftState == ShiftState.OFF) {
             shiftState = ShiftState.ONCE
         }
         nextWords = engine.predictNextWord()
     }
+
+    /**
+     * Accept the word being composed exactly as it stands — its text is already in the
+     * editor as composing text, so it only has to be finished there. `commitText` would
+     * put the caret at the end of the word, which is wrong whenever the user placed it
+     * inside.
+     *
+     * @return the character just before the caret afterwards, or null when nothing was
+     *   being composed.
+     */
+    private fun acceptCompositionInPlace(): Char? {
+        val engine = engine ?: return null
+        if (composition.isEmpty) return null
+        val shown = applyShift(composition.composing, composingShift())
+        val cursor = composition.cursor.coerceIn(0, shown.length)
+        val committed = engine.commitInline()?.let { applyShift(it, composingShift()) } ?: return null
+        val before = if (committed == shown) {
+            currentInputConnection?.finishComposingText()
+            tracker.finishComposing()
+            shown.getOrNull(cursor - 1)
+        } else {
+            // The engine settled on different text than was shown: replace it.
+            commitToEditor(committed)
+            committed.lastOrNull()
+        }
+        if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
+        resumedCase = null
+        composition = Composition.Empty
+        return before
+    }
+
+    /** `commitText`, mirrored in the tracker. */
+    private fun commitToEditor(text: String) {
+        currentInputConnection?.commitText(text, 1) ?: return
+        tracker.commit(text.length)
+    }
+
+    /** Delete the character before the caret, mirrored in the tracker. */
+    private fun deleteBeforeCaret() {
+        currentInputConnection?.deleteSurroundingText(1, 0) ?: return
+        tracker.deleteBefore(1)
+    }
+
+    /** Remember the space just added after [word], so a closing mark can swallow it. */
+    private fun markAutoSpace(word: String) {
+        autoSpaceAt = tracker.selStart
+        autoSpaceGeneration = tracker.generation
+        autoSpaceAfter = word.lastOrNull()
+    }
+
+    /** True when nothing has happened since prediction added a space after a word. */
+    private fun hasAutoSpace(): Boolean =
+        tracker.isKnown && autoSpaceAt == tracker.selStart && autoSpaceGeneration == tracker.generation
+
+    /**
+     * Re-open the word that ends exactly at the caret, if there is one. [before] and
+     * [after] are the text around the caret as it now is.
+     */
+    private fun reopenWordBeforeCaret(before: String, after: String) {
+        if (!tracker.isKnown) return
+        if (after.firstOrNull()?.isWordChar() == true) return
+        val word = before.takeLastWhile { it.isWordChar() }
+        if (word.length < MIN_EDITABLE_WORD) return
+        reopen(word, word.length, tracker.selStart)
+    }
+
+    /** Shift for the word being composed: a re-opened word keeps its own case. */
+    private fun composingShift(): ShiftState = resumedCase ?: shiftState
 
     /**
      * Offer to save the word just finished, when the engine does not recognise it —
@@ -684,7 +958,19 @@ class T9InputMethodService :
      */
     private fun unknownWordBeforeCursor(): String? {
         val engine = engine ?: return null
-        return wordBeforeCursor()?.takeIf { it.length in 2..64 && !engine.isKnown(it) }
+        // Never offer to save what is typed in a password, number or incognito field.
+        if (!fieldLearns || numericField) return null
+        return wordBeforeCursor()
+            ?.trim { it in OFFER_TRIM }
+            ?.takeIf { it.length in 2..64 && !engine.isKnown(it) }
+    }
+
+    /** Offer to save [committed] — the word we just put in the editor — if it is unknown. */
+    private fun offerFor(committed: String): String? {
+        val engine = engine ?: return null
+        if (!fieldLearns || numericField) return null
+        return committed.trim { it in OFFER_TRIM }
+            .takeIf { it.length in 2..64 && !it.any(Char::isWhitespace) && !engine.isKnown(it) }
     }
 
     /**
@@ -710,6 +996,7 @@ class T9InputMethodService :
     private fun clearComposingState() {
         composition = Composition.Empty
         stripLetters = emptyList()
+        resumedCase = null
     }
 
 
@@ -745,6 +1032,7 @@ class T9InputMethodService :
             moveCursorWithMeta(dx, dy, KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON)
             return
         }
+        tracker.unknown()
         if (selectionAnchor < 0) selectionAnchor = snap.selStart
         val anchor = selectionAnchor
         // The end that moves is whichever one is not the anchor.
@@ -769,6 +1057,7 @@ class T9InputMethodService :
         }
         if (selectionAnchor < 0) selectionAnchor = snap.selStart
         val moving = if (snap.selStart == selectionAnchor) snap.selEnd else snap.selStart
+        tracker.unknown()
         val rel = moving - snap.start
         val target = if (start) snap.text.lastIndexOf('\n', rel - 1) + 1
             else snap.text.indexOf('\n', rel).let { if (it < 0) snap.text.length else it }
@@ -811,6 +1100,7 @@ class T9InputMethodService :
      */
     private fun sendKeyWithMeta(keyCode: Int, meta: Int) {
         val ic = currentInputConnection ?: return
+        tracker.unknown()
         val now = android.os.SystemClock.uptimeMillis()
         ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
         ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
@@ -824,6 +1114,7 @@ class T9InputMethodService :
     private fun finishPunctuation() {
         val mark = punctuation.current ?: return
         currentInputConnection?.finishComposingText()
+        tracker.finishComposing()
         if (mark in Punctuation.SENTENCE_ENDING && shiftState == ShiftState.OFF) {
             shiftState = ShiftState.ONCE
         }
@@ -837,13 +1128,24 @@ class T9InputMethodService :
             // Reached by backspacing the last key away. Nothing was finished, so there
             // is nothing to predict a successor for — the strip goes back to idle.
             ic.finishComposingText()
+            tracker.finishComposing()
             nextWords = emptyList()
             return
         }
 
-        val text = applyShift(composition.composing)
+        val text = applyShift(composition.composing, composingShift())
+        // One batch, so the editor reports a single selection change for the text and
+        // the caret together rather than a transient caret-at-the-end in between.
+        ic.beginBatchEdit()
         ic.setComposingText(text, 1)
-        placeCaretWithinComposition(ic, text.length, composition.cursor)
+        val cursor = composition.cursor.coerceIn(0, text.length)
+        if (tracker.isKnown) {
+            tracker.setComposing(text.length, cursor)
+            if (cursor < text.length) ic.setSelection(tracker.selStart, tracker.selEnd)
+        } else {
+            placeCaretWithinComposition(ic, text.length, cursor)
+        }
+        ic.endBatchEdit()
         nextWords = emptyList()
     }
 
@@ -874,9 +1176,11 @@ class T9InputMethodService :
     private fun commit(text: String, addSpace: Boolean = false) {
         val ic = currentInputConnection
         val separator = if (addSpace && !nextCharIsSeparator()) " " else ""
-        justCommitted = true
         ic?.commitText(text + separator, 1)
+        tracker.commit(text.length + separator.length)
+        if (separator.isNotEmpty()) markAutoSpace(text)
         composition = Composition.Empty
+        resumedCase = null
         nextWords = engine?.predictNextWord().orEmpty()
         if (shiftState == ShiftState.ONCE) shiftState = ShiftState.OFF
     }
@@ -905,15 +1209,25 @@ class T9InputMethodService :
 
     private fun applyShift(text: String, state: ShiftState = shiftState): String = when (state) {
         ShiftState.OFF -> text
-        ShiftState.ONCE -> text.replaceFirstChar { it.uppercase() }
+        // The first *letter*: "@juan" capitalises to "@Juan".
+        ShiftState.ONCE -> text.indexOfFirst { it.isLetter() }.let { i ->
+            if (i < 0) text else text.substring(0, i) + text[i].uppercase() + text.substring(i + 1)
+        }
         ShiftState.LOCK -> text.uppercase()
     }
 
     private companion object {
         const val CONTEXT_CHARS = 64
-        const val MAX_PENDING = 24
+        /** Keys remembered while the dictionaries load — far more than anyone types in that time. */
+        const val MAX_PENDING = 256
         const val MIN_EDITABLE_WORD = 2
         const val SEPARATORS = ".,;:!?)]}\"'"
+        /** Strip symbols that begin a token rather than being typed on their own. */
+        val TOKEN_STARTERS = setOf("#", "+")
+        /** Punctuation stripped from a token before it is offered for saving. */
+        const val OFFER_TRIM = ".,;:!?)]}(\"'¿¡…"
+        val RESYNC = Any()
+        const val RESYNC_DELAY_MS = 250L
     }
 }
 
@@ -927,5 +1241,5 @@ enum class ShiftState {
     }
 }
 
-/** Letters and the apostrophe form a word for the purposes of re-editing. */
-private fun Char.isWordChar(): Boolean = isLetter() || this == '\''
+/** Letters, digits and the apostrophe form a word for the purposes of re-editing. */
+private fun Char.isWordChar(): Boolean = isLetter() || isDigit() || this == '\''

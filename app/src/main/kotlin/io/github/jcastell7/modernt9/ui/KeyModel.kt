@@ -51,7 +51,7 @@ object SymbolPages {
 
     /** Shown in the left strip when nothing is being composed. Scrolls vertically. */
     val QUICK_SYMBOLS = listOf(
-        "!", "?", "'", "~", "-", "_", ":", ";", "\"", "(", ")", "/", "&", "%", "+", "=",
+        "!", "?", "'", "#", "~", "-", "_", ":", ";", "\"", "(", ")", "/", "&", "%", "+", "=",
     )
 }
 

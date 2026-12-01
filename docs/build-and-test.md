@@ -83,8 +83,8 @@ of throwing.
 | Module | Tests | Suites |
 |---|---:|---|
 | `engine-api` | 40 | `KeypadTest` (E.161 mapping, folding, collisions such as `gold` = 4653), `ExtendedEncodingTest` (emails/URLs, never null), `SpanishEncodingTest` (`ñ`, accents), `PunctuationTest` (cycles per field and language), `ModelTest` |
-| `engine-trie` | 234 | `DigitTrieTest` (insert, exact, best-first completions, remove), `LearnedStoreTest` (TSV round-trip, legacy format, malformed lines), `TrieEngineTest` / `TrieEngineBehaviourTest` (sessions, field policy, selection bounds, missing dictionary), `RankingTiersTest`, `UsageAndCompletionsTest` (usage bonus, completions), `SingleLetterWordsTest`, `PhraseTest`, `SymbolKeyAndNewWordTest` (`@` continuation, `isKnown`), `LocksAndApostropheTest`, `CaretTest`, `EditingAndLettersTest`, `AccentsAndComposingTest`, `MultiLanguageTest`, `BilingualTest` |
-| `app` | 67 | `EditorFieldsTest` (every password/email/URI/number variant, incognito), `ShiftStateTest`, `EnginesRegistryTest` (lookup, fallback), `MultiTapTest`, `PunctuationCyclerTest`, `ClipboardHistoryTest`, `WordsFileTest`, `KeyboardMetricsTest` |
+| `engine-trie` | 272 | `DigitTrieTest` (insert, exact, best-first completions, remove), `LearnedStoreTest` (TSV round-trip, legacy format, malformed lines), `TrieEngineTest` / `TrieEngineBehaviourTest` (sessions, field policy, selection bounds, missing dictionary), `RankingTiersTest`, `UsageAndCompletionsTest` (usage bonus, completions), `SingleLetterWordsTest`, `PhraseTest`, `SymbolKeyAndNewWordTest` (`@` continuation, `isKnown`), `LocksAndApostropheTest`, `CaretTest`, `EditingAndLettersTest`, `AccentsAndComposingTest`, `MultiLanguageTest`, `BilingualTest`, `NumbersAndDeletionTest` (literal digits, saved numbers, full exact-length list, learning only known words, hiding/restoring, editing inside a word) |
+| `app` | 78 | `EditorFieldsTest` (every password/email/URI/number variant, incognito), `ShiftStateTest`, `EnginesRegistryTest` (lookup, fallback), `MultiTapTest`, `PunctuationCyclerTest`, `ClipboardHistoryTest`, `WordsFileTest`, `KeyboardMetricsTest`, `SelectionTrackerTest` (expected / belated / moved reports, resync) |
 
 Some behaviours these tests pin down:
 
@@ -202,3 +202,5 @@ version, **the app the keyboard was used in**, and the log.
 | Nothing is learned | Expected in password, number and incognito fields |
 | An engine change has no effect | The engine is cached for the process. Switch to another keyboard and back, or force-stop the app |
 | Gradle out of memory | Lower `-Xmx3g` in `gradle.properties` |
+| `Internal compiler error` with `IllegalArgumentException: 25.0.4.1` (or another JDK version) | Gradle reused a Kotlin compile daemon started by another tool (for example an IDE's Java extension) on a JDK that Kotlin 2.0.21 cannot parse. Compile in-process: `./gradlew test -Pkotlin.compiler.execution.strategy=in-process`, or stop that daemon |
+| Tests fail with `Unresolved reference` for a class that exists | A stale incremental-compilation cache: `./gradlew :<module>:clean` and rebuild |

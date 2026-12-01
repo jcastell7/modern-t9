@@ -117,6 +117,12 @@ To add an engine, see [engine.md § Adding an engine](engine.md#adding-an-engine
 
 ### State
 
+Every edit the service makes to the editor is mirrored in a `SelectionTracker`
+(`SelectionTracker.kt`, pure Kotlin, unit-tested), which knows where the caret and
+composing region should be. Editors apply an IME's edits and report selections
+asynchronously, so the keyboard never trusts text read back straight after its own edit
+and never treats a late selection report as a caret move.
+
 All UI-visible state lives in the service as Compose `mutableStateOf` fields:
 `composition`, `nextWords`, `shiftState`, `languageTag`, `layer` (current pane),
 `predictionOn`, `newWord` (the save-this-word offer), `longPressOptions`,
@@ -151,7 +157,7 @@ actions, and clipboard management.
 | `onWindowShown` / `onWindowHidden` | Re-attach owners, then drive the lifecycle `START/RESUME` and `PAUSE/STOP`. A visible IME window is the real "resumed" state |
 | `onStartInput` | Classify the field, read up to 64 characters before the caret, call `engine.startSession`, set up punctuation for the field and language, and arm shift only if the field wants sentence caps **and** the caret is really at a sentence start |
 | `onStartInputView` | Reset to the main pane and refresh clipboard items |
-| `onUpdateSelection` | Re-open a word for editing when the caret is placed in it. See [keyboard-ui.md](keyboard-ui.md#re-editing-a-word) |
+| `onUpdateSelection` | Classify the report with `SelectionTracker` (expected / belated / moved) and, only on a real move, re-open the word the caret was placed in. See [keyboard-ui.md](keyboard-ui.md#re-editing-a-word) |
 | `onFinishInput` | `engine.endSession()`, which flushes learned data |
 | `onDestroy` | Stop the clipboard listener and end the session. The engine is **not** closed because it is cached for the process |
 
@@ -197,6 +203,7 @@ leak passwords into the user dictionary.
 | Learned words | `files/engines/trie/learned-words.tsv` | `word⇥uses⇥added-epoch-ms`, versioned header | **No** |
 | Learned bigrams | `files/engines/trie/learned-bigrams.tsv` | `previous⇥next⇥count` | **No** |
 | Saved phrases | `files/engines/trie/user-phrases.tsv` | `phrase⇥weight⇥added-epoch-ms⇥uses` | **No** |
+| Hidden dictionary words | `files/engines/trie/hidden-words.txt` | one word per line | **No** |
 | Settings | `shared_prefs/settings.xml` | engine id, language, scale, bottom inset, debug flag | Yes |
 | Debug log (opt-in) | `<external-files>/logs/modern-t9.log` (+ `.1.log`) | text, rotates at 512 KB | No |
 | Clipboard history | memory only, 25 entries max | — | never written |

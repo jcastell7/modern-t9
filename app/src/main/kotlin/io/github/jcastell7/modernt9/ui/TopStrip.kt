@@ -11,6 +11,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -93,6 +103,9 @@ private fun NewWordBar(word: String, onAction: (KeyAction) -> Unit) {
 /**
  * The candidate list. The teal entry is what space will accept — the word shown inline.
  * That is the best word *of the typed length*; a likelier longer word may sit before it.
+ *
+ * Chevrons on either side show whether the list continues that way, and tapping one
+ * scrolls a screenful. A long press on a word asks whether to delete it.
  */
 @Composable
 private fun CandidateRow(
@@ -101,14 +114,31 @@ private fun CandidateRow(
     inline: String,
     onAction: (KeyAction) -> Unit,
 ) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val canScrollLeft by remember { derivedStateOf { listState.canScrollBackward } }
+    val canScrollRight by remember { derivedStateOf { listState.canScrollForward } }
+    // A new composition starts at the front: the best guesses are first.
+    LaunchedEffect(candidates.firstOrNull()?.text, candidates.size) { listState.scrollToItem(0) }
+
+    fun page(forward: Boolean) = scope.launch {
+        val width = listState.layoutInfo.viewportSize.width.toFloat()
+        listState.animateScrollBy(if (forward) width * 0.8f else -width * 0.8f)
+    }
+
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        StripChevron("‹", visible = canScrollLeft) { page(forward = false) }
         LazyRow(
+            state = listState,
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            contentPadding = PaddingValues(horizontal = 6.dp),
+            contentPadding = PaddingValues(horizontal = 2.dp),
         ) {
             itemsIndexed(candidates) { index, candidate ->
                 val accepted = if (isPrediction) index == 0 else candidate.text == inline
+                // Bare letters and the literal digits are not dictionary entries.
+                val deletable = candidate.source != CandidateSource.LITERAL &&
+                    candidate.source != CandidateSource.LETTER
                 Text(
                     text = candidate.text,
                     color = when {
@@ -123,29 +153,37 @@ private fun CandidateRow(
                     fontWeight = if (accepted) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     modifier = Modifier
-                        .clickable {
-                            // A prediction is not part of any composition, so it cannot
-                            // be selected by index — it is committed directly.
-                            if (isPrediction) onAction(KeyAction.NextWord(candidate))
-                            else onAction(KeyAction.SelectCandidate(index))
+                        .pointerInput(candidate.text, index, isPrediction) {
+                            detectTapGestures(
+                                onTap = {
+                                    // A prediction is not part of any composition, so it
+                                    // cannot be selected by index — it is committed directly.
+                                    if (isPrediction) onAction(KeyAction.NextWord(candidate))
+                                    else onAction(KeyAction.SelectCandidate(index))
+                                },
+                                onLongPress = if (deletable) {
+                                    { onAction(KeyAction.RequestDelete(candidate.text)) }
+                                } else null,
+                            )
                         }
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
         }
-        // The chevron TouchPal shows when the list overflows.
-        if (candidates.size > 3) {
-            Text(
-                "›",
-                color = T9Theme.textSecondary,
-                fontSize = 24.sp,
-                modifier = Modifier
-                    .clickable { onAction(KeyAction.ExpandCandidates) }
-                    .padding(horizontal = 10.dp),
-            )
-        }
+        StripChevron("›", visible = canScrollRight) { page(forward = true) }
     }
 }
+
+/** Kept in the layout when hidden, so the list does not shift as it scrolls. */
+@Composable
+private fun StripChevron(glyph: String, visible: Boolean, onClick: () -> Unit) = Text(
+    glyph,
+    color = if (visible) T9Theme.textSecondary else T9Theme.background,
+    fontSize = 24.sp,
+    modifier = Modifier
+        .clickable(enabled = visible, onClick = onClick)
+        .padding(horizontal = 8.dp),
+)
 
 /** `basic-layout.png` top bar: cursor tools, gesture hint, theme, emoji. */
 @Composable

@@ -33,6 +33,7 @@ interface InputEngine : AutoCloseable {
     fun switchLanguage(languageTag: String): Boolean  // must be cheap
 
     fun onDigit(digit: Char): Composition
+    fun onLiteralDigit(digit: Char): Composition?     // the digit itself; null = unsupported
     fun onBackspace(): Composition
     fun reset(): Composition
     fun onSymbolKey(): Composition?                   // '@' key: continue a phrase, or null
@@ -82,7 +83,9 @@ without knowing which engine is active.
 | `novelWords()` | Learned words that **no** dictionary contains: names, slang. This is what "My words" lists |
 | `addPhrase` / `removePhrase` / `phrases()` | Verbatim, case-preserving tokens (emails, URLs, handles). Removing a phrase also forgets the same text as a learned word |
 | `importWord` / `importPhrase` | Merge an exported entry, keeping the higher use count and the earlier date. Importing the same file twice changes nothing |
-| `clear()` | Wipe learned words, bigrams and phrases |
+| `delete(word)` | Take a word out of the suggestions whatever its origin: removes a phrase, forgets a learned word, and **hides** a bundled-dictionary word (the asset cannot be edited). Used by long-press on the strip |
+| `hidden()` / `restore(word)` | List and un-hide dictionary words removed with `delete`. Saving the word again (`add`/`addPhrase`/import) also un-hides it |
+| `clear()` | Wipe learned words, bigrams, phrases and hidden words |
 
 `UserWord(word, weight, addedAt, uses)`. `uses` can be compared across words and
 phrases, while `weight` is engine-internal.
@@ -275,16 +278,18 @@ single use (2,000) already outweighs most of the long tail.
 The letters are the exact-length entries, so **space commits a bare letter** while the
 word suggestions stay one tap away.
 
-**Several keys pressed:**
+**Several keys pressed** (or one literal digit):
 
-1. phrases: exact matches, then completions (up to 4 of each)
-2. exact-length words from every active trie (merged by highest weight, filtered by
-   letter locks)
-3. completions from every active trie (8 per trie, lock-filtered)
-4. sort by score and cut to **12**, but the best exact-length candidate is always kept.
-   If no exact-length word exists, the plain letter reading of the keys (`defaultLetters`,
-   with pins applied) is added
-5. append the literal digits
+1. phrases: exact matches, then completions (up to 4 of each), filtered by pins
+2. exact-length words from every active trie (all of them, up to 200 per trie; merged
+   by highest weight, filtered by pins, hidden words removed)
+3. completions from every active trie (8 per trie, pin-filtered, hidden removed)
+4. sort by score. **Every exact-length word is kept** — the strip scrolls, and the word
+   the user is looking for must never be cut for a likelier longer guess. Completions
+   fill what is left of 12 slots, with at least 4 always kept. If no exact-length word
+   exists, the plain letter reading of the keys (`defaultLetters`, with pins applied) is
+   added
+5. append the literal digits (unless that text is already listed)
 
 **Inline text** is the first exact-length, non-literal candidate, or the plain
 letters. Only an exact-length word is ever shown inline, because showing a completion
@@ -295,7 +300,9 @@ exactly that text.
 
 | Constant | Value | Meaning |
 |---|---:|---|
-| `MAX_CANDIDATES` | 12 | strip length before literals |
+| `MAX_CANDIDATES` | 12 | strip length that completions may fill up to |
+| `MAX_EXACT` | 200 | exact-length words fetched per dictionary |
+| `MIN_COMPLETIONS_SHOWN` | 4 | completions kept however many exact-length words there are |
 | `MAX_COMPLETIONS` | 8 | per dictionary |
 | `MAX_PHRASES` | 4 | exact and completion phrases each |
 | `MAX_NEXT_WORDS` | 3 | next-word suggestions |
@@ -315,9 +322,14 @@ not, so next-word context stays accurate.
 1. `normalise` the text. A non-word clears `lastCommitted` and stops.
 2. If the field may not learn (`PASSWORD`, `NUMBER`, or incognito), only
    `lastCommitted` is updated.
-3. Otherwise: increment the word's use count, insert it into **every** language's trie
-   (a name or a borrowed word belongs to the user whatever dictionary is active), and
-   record the `(lastCommitted → word)` bigram.
+3. **Only known words are learned**: a word in a bundled dictionary, or one already in
+   the learned store (because the user saved it). Anything else — a typo, a name, a run
+   of plain letters — is not stored, clears `lastCommitted`, and records no bigram.
+   New words enter only through the keyboard's ⊕ save offer, Settings → My words, or
+   import. Hidden words are never learned.
+4. Otherwise: increment the word's use count, insert it into **every** language's trie
+   (a borrowed word belongs to the user whatever dictionary is active), and record the
+   `(lastCommitted → word)` bigram when the previous word is also learnable.
 
 `selectCandidate` learns the chosen word, **except phrases**. A picked phrase has its
 weight and use count bumped in the phrase store and is never re-learned as a plain
@@ -350,8 +362,28 @@ handles and codes.
 - `isKnown()` treats phrases, learned words and active-dictionary words as known. The
   keyboard uses it to decide whether to offer saving the word just typed.
 
-Limitation: a phrase that begins with a digit or symbol cannot be reached, because
-composition starts from letter keys.
+**Numbers and mixed tokens.** `onLiteralDigit(d)` puts the digit itself into the
+composition and pins that position to the digit (a literal digit never matches a letter
+on the same key). Letters already composed are frozen as shown, so `hello` + literal `2`
+is `hello2`. Phrase matching uses the extended encoding, where a digit is itself, so
+saved numbers (`12345`) and tokens starting with a digit (`2fa@x.com`) are reached from
+their first keys; a saved number made only of 2–9 is also reached by plain key taps.
+A token made only of literal digits skips the single-key letter list.
+
+**Tokens that start with a symbol.** `startWithSymbol(c)` starts a composition of its
+own: `1` (every symbol is the punctuation key in the extended encoding) pinned to `c`.
+`onSymbolKey()` with nothing composed calls it with `@`; the keyboard calls it with `#`
+and `+` from the left strip. A saved phrase only answers its own symbol — `#trabajo`
+is not offered after `@`. A run of leading symbol pins is treated as a
+prefix: saved phrases are matched on the whole sequence and listed **first** (having
+typed `@`, a saved `@juan` is the likeliest meaning), and the keys after the prefix are
+predicted as an ordinary word with the prefix put back in front (`@` + 43556 →
+`@hello`). Choosing `@hello` learns `hello`. Phrases that match only the keys after the
+prefix are not offered with the symbol glued on.
+
+So `#` + 87 offers a saved `#trabajo`, and `+` + flicked 155 a saved `+15551234`.
+
+Limitation: a phrase that begins with any other symbol cannot be reached by typing.
 
 ---
 
@@ -363,11 +395,22 @@ to digits, places the caret, and pins the original spelling at the top of the li
 and the user's casing is never changed silently. Once a key is added or removed, the
 pin is dropped and normal ranking resumes.
 
+**The first change keeps the rest of the word.** On the first key or backspace after
+`resumeEditing`, every letter of the original word is pinned where it is, so typing
+key 8 at the caret of `he|llo` gives `hetllo` with only the new letter open — not a
+fresh decoding of `438556`. A dictionary word that matches the pinned letters still
+wins (`goo` + 3 → `good`).
+
+A word containing digits (`abc123`) can be re-opened too: its letters are encoded as
+keys and each non-letter position is pinned to its character. Tokens with other
+symbols (`user@mail.com`) are refused; they are phrases, reached by typing.
+
 `lockLetter(letter)` pins a letter at `caret − 1`. Candidates are then filtered to words
 with that letter at that position (accent-insensitive), so choosing `ñ` from the strip
 means "this key was ñ" and does not append an `ñ`.
 
-`lastKeyLetters()` feeds the left strip: the last key's letters, plus up to six other
+`lastKeyLetters()` feeds the left strip: the letters of the key **just before the
+caret** (not the word's last key, which differs when typing mid-word), plus up to six other
 characters that the current candidates actually have at that position. This is how
 `í`, `ñ` and similar forms appear when a real word uses them there.
 
@@ -406,6 +449,15 @@ spotify	2	1758355200000
 Sorted by use count. A file **without** the versioned header comes from an earlier
 format that stored `8 × uses`. On load those values are divided by 8 (minimum 1) and
 the file is marked for rewrite.
+
+### `hidden-words.txt`
+
+```
+# words hidden from suggestions — one per line
+bas
+```
+
+Bundled-dictionary words the user deleted from the strip. Rewritten on every change.
 
 ### `learned-bigrams.tsv`
 

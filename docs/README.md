@@ -14,7 +14,7 @@ tested and released.
 | **Platform** | Android 8.0+ (`minSdk 26`), `targetSdk`/`compileSdk 36` |
 | **Stack** | Kotlin 2.0.21, Jetpack Compose (BOM 2024.12.01), AGP 8.7.3, Gradle 9.3.1 |
 | **Permissions** | None declared |
-| **Tests** | About 340 JVM unit tests. No emulator needed |
+| **Tests** | 390 JVM unit tests. No emulator needed |
 
 ## Contents
 
@@ -74,10 +74,15 @@ These are true of the current release and worth stating in release notes:
 - There are no instrumented or UI tests. The IME service and the Compose UI are tested
   by hand only.
 - The keyboard has one dark theme and no theme options.
-- A saved phrase that begins with a digit or symbol (`2fa@x.com`) cannot be reached by
-  typing, because matching starts from the letter keys.
-- The first keyboard open after a process start takes a moment while both dictionaries
-  load. Keys pressed during that time are queued and replayed, not lost.
+- A saved phrase that begins with a symbol other than `@`, `#` or `+` cannot be reached
+  by typing. Ones that begin with those, or with a digit, can.
+- The first keyboard open after a process start takes a moment (about 2.5 s on a
+  debug build) while both dictionaries load. Keys pressed during that time are queued
+  and replayed; backspace works immediately, deleting text or cancelling the last
+  queued key.
+- Learned use counts are written when a field loses focus. If the process is killed
+  mid-session, uses since the last write are lost (saved words and phrases are written
+  at once).
 - `PunctuationCycler` (multi-tap punctuation on a single key) is implemented and tested
   but not wired to any key. Punctuation is typed from the bottom row, the swipe-downs,
   the left strip and the symbol panes.

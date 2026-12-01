@@ -168,10 +168,11 @@ private fun PhraseManager(vm: PhrasesViewModel = viewModel()) {
 
     Text("My words", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
     Text(
-        "Words you typed that the dictionary did not know, and phrases you saved — " +
-            "email addresses, URLs, handles. Type the first few keys of the digit code " +
-            "to bring one up. Remove takes a word out of the predictions. Export writes " +
-            "them all to a text file you can edit and import on another phone.",
+        "Words and phrases you saved with ⊕ — names, email addresses, URLs, numbers. " +
+            "Type the first few keys of the digit code to bring one up. Remove takes a " +
+            "word out of the predictions. Dictionary words removed from the suggestion " +
+            "strip (long press) are listed too, with Restore. Export writes your words " +
+            "to a text file you can edit and import on another phone.",
         fontSize = 12.sp,
         modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
     )
@@ -235,14 +236,22 @@ private fun PhraseManager(vm: PhrasesViewModel = viewModel()) {
                         Text(
                             buildString {
                                 append("keys: ").append(row.digits)
-                                append(if (row.isPhrase) " · saved" else " · learned")
-                                append(", used ").append(row.uses).append('×')
-                                if (row.addedAt > 0) append(" · ").append(dateFormat.format(java.util.Date(row.addedAt)))
+                                if (row.isHidden) {
+                                    append(" · removed from suggestions")
+                                } else {
+                                    append(if (row.isPhrase) " · saved" else " · learned")
+                                    append(", used ").append(row.uses).append('×')
+                                    if (row.addedAt > 0) append(" · ").append(dateFormat.format(java.util.Date(row.addedAt)))
+                                }
                             },
                             fontSize = 11.sp,
                         )
                     }
-                    TextButton(onClick = { vm.remove(row.text) }) { Text("Remove") }
+                    if (row.isHidden) {
+                        TextButton(onClick = { vm.restore(row.text) }) { Text("Restore") }
+                    } else {
+                        TextButton(onClick = { vm.remove(row.text) }) { Text("Remove") }
+                    }
                 }
             }
         }

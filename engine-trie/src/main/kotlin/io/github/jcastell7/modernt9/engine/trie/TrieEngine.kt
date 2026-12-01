@@ -43,6 +43,7 @@ class TrieEngine internal constructor(
 
     private val learned = LearnedStore(resources.dataDir())
     private val phraseStore = PhraseStore(resources.dataDir())
+    private val hidden = HiddenStore(resources.dataDir())
 
     private var context = EditorContext()
     private val digits = StringBuilder()
@@ -84,6 +85,7 @@ class TrieEngine internal constructor(
         override fun add(word: String, weight: Int) {
             val w = normalise(word) ?: return
             val encoded = Keypad.encode(w) ?: return
+            hidden.remove(w)
             learned.noteWord(w, weight.coerceAtLeast(1), USE_CAP)
             // Present in every trie so it is offered whichever language is active. Its
             // rank comes from usageBonus, not from the trie weight.
@@ -114,12 +116,30 @@ class TrieEngine internal constructor(
         override fun clear() {
             learned.clear()
             phraseStore.clear()
+            hidden.clear()
         }
+
+        override fun delete(word: String): Boolean {
+            val text = word.trim()
+            if (text.isEmpty()) return false
+            var changed = false
+            if (phraseStore.phrases.containsKey(text)) changed = removePhrase(text)
+            if (forgetWord(text)) changed = true
+            // A bundled-dictionary word cannot be erased from the asset; hide it instead.
+            val w = normalise(text)
+            if (w != null && isDictionaryWord(w) && hidden.add(w)) changed = true
+            return changed
+        }
+
+        override fun hidden(): List<String> = hidden.all()
+
+        override fun restore(word: String): Boolean = normalise(word)?.let(hidden::remove) == true
 
         override fun addPhrase(phrase: String, weight: Int) {
             val p = phrase.trim()
             if (p.isEmpty()) return
             phraseStore.add(p, weight)
+            normalise(p)?.let(hidden::remove)
             phraseTrie.reinforce(Keypad.encodeExtended(p), p, weight, WEIGHT_CAP)
             phraseStore.flush()
         }
@@ -140,6 +160,7 @@ class TrieEngine internal constructor(
             val w = normalise(entry.word) ?: return false
             val encoded = Keypad.encode(w) ?: return false
             val changed = learned.merge(w, entry.uses.coerceAtLeast(1), entry.addedAt)
+            hidden.remove(w)
             if (changed) {
                 tries.values.forEach { it.reinforce(encoded, w, LEARN_DELTA, WEIGHT_CAP) }
                 learned.flush()
@@ -199,6 +220,7 @@ class TrieEngine internal constructor(
 
         phraseStore.load()
         rebuildPhraseTrie()
+        hidden.load()
     }
 
     private fun rebuildPhraseTrie() {
@@ -281,6 +303,7 @@ class TrieEngine internal constructor(
     override fun onDigit(digit: Char): Composition {
         // Typing a new key ends the correction of an existing word.
         if (digits.isEmpty()) { editing = null; editingDigits = null; caret = 0 }
+        else freezeEditedWord()
         // Only 2-9 compose. '1' is the punctuation key and '0' is space, so the UI never
         // sends them here. A phrase containing symbols is reached by its letter prefix:
         // four taps of "5826" surfaces user@gmail.com.
@@ -293,9 +316,45 @@ class TrieEngine internal constructor(
         return composition()
     }
 
+    override fun onLiteralDigit(digit: Char): Composition? {
+        if (digit !in '0'..'9') return null
+        if (digits.isEmpty()) {
+            editing = null; editingDigits = null; caret = 0; locked.clear()
+        } else if (!freezeEditedWord()) {
+            // Freeze the letters already on screen: "hello" + literal 2 is "hello2", not
+            // whatever the new, now letter-less sequence would decode to.
+            val shown = composition().composing
+            if (shown.length == digits.length) {
+                shown.forEachIndexed { i, c -> if (i !in locked) locked[i] = c.lowercaseChar() }
+            }
+        }
+        val at = caret.coerceIn(0, digits.length)
+        shiftLocks(from = at, by = 1)
+        digits.insert(at, digit)
+        locked[at] = digit
+        caret = at + 1
+        return composition()
+    }
+
+    /**
+     * The first change to a re-opened word keeps the rest of it: every letter already in
+     * the document is pinned where it is, so inserting a key at the caret of "hello"
+     * gives "he?llo" with only the new letter open — not a fresh decoding of the whole
+     * sequence, which turned an edited word into unrelated letters.
+     *
+     * @return true if the word was frozen now.
+     */
+    private fun freezeEditedWord(): Boolean {
+        val original = editing ?: return false
+        if (digits.toString() != editingDigits || original.length != digits.length) return false
+        original.forEachIndexed { i, c -> if (i !in locked) locked[i] = c.lowercaseChar() }
+        return true
+    }
+
     override fun onBackspace(): Composition {
         // Delete just before the caret, not blindly off the end.
         if (digits.isNotEmpty() && caret > 0) {
+            freezeEditedWord()
             locked.remove(caret - 1)
             digits.deleteCharAt(caret - 1)
             shiftLocks(from = caret, by = -1)
@@ -315,11 +374,13 @@ class TrieEngine internal constructor(
 
     override fun resumeEditing(word: String, caretOffset: Int): Composition? {
         if (word.isBlank()) return null
-        val encoded = Keypad.encode(word)?.takeIf { it.isNotEmpty() } ?: return null
+        locked.clear()
+        val encoded = Keypad.encode(word)?.takeIf { it.isNotEmpty() }
+            ?: mixedEncoding(word)?.also { (_, locks) -> locked.putAll(locks) }?.first
+            ?: return null
         digits.setLength(0)
         digits.append(encoded)
         caret = caretOffset.coerceIn(0, encoded.length)
-        locked.clear()
         // Kept exactly as it appears in the document, so choosing it is a no-op rather
         // than silently re-casing the user's text.
         editing = word
@@ -327,8 +388,27 @@ class TrieEngine internal constructor(
         return composition()
     }
 
+    /**
+     * Encode a token that mixes letters with digits or symbols ("abc123", "2fa") so it
+     * can be re-opened: every non-letter position is pinned to its actual character, the
+     * same way a literal digit typed into a composition is.
+     */
+    private fun mixedEncoding(word: String): Pair<String, Map<Int, Char>>? {
+        val folded = Keypad.foldToAscii(word.lowercase())
+        if (folded.length != word.length) return null
+        // Letters, digits and the apostrophe only — what the caret-in-a-word detection
+        // treats as one word. "user@mail.com" is a phrase, reached by typing, not this.
+        if (!folded.all { it in 'a'..'z' || it in '0'..'9' || it == '\'' }) return null
+        val locks = HashMap<Int, Char>()
+        folded.forEachIndexed { i, c -> if (c !in 'a'..'z') locks[i] = c }
+        return Keypad.encodeExtended(word) to locks
+    }
+
     override fun onSymbolKey(): Composition? {
-        if (digits.isEmpty()) return null
+        // "@" at the start of a token begins a composition of its own, so a saved
+        // handle ("@juan") is matched by the keys that follow, and an unsaved one still
+        // gets its word predicted ("@" + 43556 -> "@hello").
+        if (digits.isEmpty()) return startWithSymbol('@')
         // The symbol key contributes '1' to the extended encoding, which is how a saved
         // phrase such as "user@gmail.com" (5826-1-4624...) continues past its letters.
         val extended = digits.toString() + Keypad.PUNCTUATION_KEY
@@ -339,11 +419,22 @@ class TrieEngine internal constructor(
         return composition()
     }
 
+    override fun startWithSymbol(symbol: Char): Composition? {
+        if (digits.isNotEmpty() || symbol.isLetterOrDigit() || symbol.isWhitespace()) return null
+        editing = null; editingDigits = null; locked.clear()
+        // Every symbol is the punctuation key in the extended encoding; the pin says which.
+        digits.append(Keypad.PUNCTUATION_KEY)
+        locked[0] = symbol
+        caret = 1
+        return composition()
+    }
+
     override fun isKnown(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
         if (phraseStore.phrases.containsKey(trimmed)) return true
         val word = normalise(trimmed) ?: return false
+        if (word in hidden) return false
         if (learned.unigrams.containsKey(word)) return true
         val encoded = Keypad.encode(word) ?: return false
         return activeTries.any { trie -> trie.exact(encoded, 32).any { it.word == word } }
@@ -390,13 +481,15 @@ class TrieEngine internal constructor(
     }
 
     override fun lastKeyLetters(): List<String> {
-        val last = digits.lastOrNull() ?: return emptyList()
+        // The key just before the caret — the one the strip pins — not the last key of
+        // the word: typing into the middle of "hello" asks about the new letter there.
+        val position = caret - 1
+        val last = digits.getOrNull(position) ?: return emptyList()
         val base = Keypad.letterHints(last, hintLanguage)?.map { it.toString() } ?: return emptyList()
 
         // Add the characters that actually occur in this position across the current
         // candidates. That is what surfaces "ñ", "í" and other accented forms — they
         // are only worth offering when a real word uses them here.
-        val position = digits.length - 1
         val predicted = buildCandidates(digits.toString())
             .asSequence()
             .filter { it.source != CandidateSource.LITERAL }
@@ -427,7 +520,73 @@ class TrieEngine internal constructor(
         )
     }
 
+    /** How many leading positions are pinned to symbols — the "@" of "@juan". */
+    private fun symbolPrefixLength(): Int {
+        var n = 0
+        while (locked[n]?.let { !it.isLetterOrDigit() } == true) n++
+        return n
+    }
+
+    /**
+     * A composition that starts with symbols: saved phrases are matched on the whole
+     * sequence, and the keys after the symbols are predicted as an ordinary word with the
+     * symbols put back in front of each suggestion.
+     */
+    private fun buildPrefixedCandidates(seq: String, prefixLength: Int): List<Candidate> {
+        val prefix = (0 until prefixLength).map { locked.getValue(it) }.joinToString("")
+        val seen = HashSet<String>()
+        // Saved tokens that start with the same symbol come first: having typed "@",
+        // a saved "@juan" is likelier than any word that merely follows an "@".
+        val phrases = ArrayList<Candidate>().also { addPhrases(it, seen, seq) }
+        phrases.sortByDescending { it.score }
+        val out = ArrayList<Candidate>()
+        if (seq.length > prefixLength) {
+            // Predict the rest with the pins shifted to it, then restore them.
+            val saved = HashMap(locked)
+            val savedEditing = editingDigits
+            locked.clear()
+            saved.forEach { (i, c) -> if (i >= prefixLength) locked[i - prefixLength] = c }
+            editingDigits = null
+            val inner = try { buildCandidates(seq.substring(prefixLength)) } finally {
+                locked.clear(); locked.putAll(saved); editingDigits = savedEditing
+            }
+            for (c in inner) {
+                // Saved phrases were matched on the whole sequence above; one matching
+                // only the keys after the symbol is a different token, not "@" + it.
+                if (c.source == CandidateSource.LITERAL || c.source == CandidateSource.PHRASE) continue
+                val text = prefix + c.text
+                if (seen.add(text)) out += c.copy(text = text)
+            }
+        } else if (seen.add(prefix)) {
+            out += Candidate(prefix, LETTER_RANK, CandidateSource.LETTER, true)
+        }
+        out.sortByDescending { it.score }
+        return phrases + out
+    }
+
+    /** Saved phrases matching [seq] exactly, then as completions, filtered by pins. */
+    private fun addPhrases(out: MutableList<Candidate>, seen: MutableSet<String>, seq: String) {
+        for (e in phraseTrie.exact(seq, MAX_PHRASES)) {
+            if (!matchesLocks(e.word)) continue
+            if (seen.add(e.word)) {
+                out += Candidate(e.word, WORD_TIER + phraseScore(e.word), CandidateSource.PHRASE, true)
+            }
+        }
+        // Fetched generously because pinned letters and literal digits filter them; at
+        // most MAX_PHRASES survive.
+        var phraseCompletions = 0
+        for (e in phraseTrie.completions(seq, MAX_PHRASES * 4)) {
+            if (phraseCompletions >= MAX_PHRASES) break
+            if (!matchesLocks(e.word)) continue
+            if (seen.add(e.word)) {
+                phraseCompletions++
+                out += Candidate(e.word, WORD_TIER + phraseScore(e.word), CandidateSource.PHRASE, false)
+            }
+        }
+    }
+
     private fun buildCandidates(seq: String): List<Candidate> {
+        symbolPrefixLength().takeIf { it > 0 }?.let { return buildPrefixedCandidates(seq, it) }
         val out = ArrayList<Candidate>(MAX_CANDIDATES + 2)
         val seen = HashSet<String>()
 
@@ -450,7 +609,9 @@ class TrieEngine internal constructor(
         // 1. One key pressed: word suggestions first, then the key's own letters.
         //    The letters stay the exact-length candidates, so a bare letter is still
         //    what space commits — the words are one tap away on the strip.
-        if (seq.length == 1) {
+        // A literal digit is not a key's letters: "1" typed as a number goes through the
+        // general path, where saved phrases and numbers can match it.
+        if (seq.length == 1 && locked[0]?.isDigit() != true) {
             addCompletions(out, seen, seq)
             val letters = ArrayList<Candidate>(4)
             Keypad.letterHints(seq[0], hintLanguage)?.forEachIndexed { index, letter ->
@@ -483,16 +644,7 @@ class TrieEngine internal constructor(
         //    the same scale as every other word: a phrase has no dictionary frequency,
         //    so it starts where a word used once starts and climbs only as it is chosen.
         //    Saving something does not make it beat words you actually type.
-        for (e in phraseTrie.exact(seq, MAX_PHRASES)) {
-            if (seen.add(e.word)) {
-                out += Candidate(e.word, WORD_TIER + phraseScore(e.word), CandidateSource.PHRASE, true)
-            }
-        }
-        for (e in phraseTrie.completions(seq, MAX_PHRASES)) {
-            if (seen.add(e.word)) {
-                out += Candidate(e.word, WORD_TIER + phraseScore(e.word), CandidateSource.PHRASE, false)
-            }
-        }
+        addPhrases(out, seen, seq)
 
         // 3. dictionary and learned words: words of the typed length and longer
         //    completions together, ranked by frequency plus the user's own use of
@@ -502,8 +654,8 @@ class TrieEngine internal constructor(
         // languages are collapsed, keeping whichever weight is higher.
         val exact = LinkedHashMap<String, Int>()
         for (trie in activeTries) {
-            for (e in trie.exact(seq, MAX_CANDIDATES)) {
-                if (!matchesLocks(e.word)) continue
+            for (e in trie.exact(seq, MAX_EXACT)) {
+                if (!matchesLocks(e.word) || e.word in hidden) continue
                 exact[e.word] = maxOf(exact[e.word] ?: 0, e.weight)
             }
         }
@@ -525,20 +677,18 @@ class TrieEngine internal constructor(
         //    the strip, however far down its weight puts it: it is kept through the cut
         //    below, and where nothing of that length is known the plain letters of the
         //    keys pressed take its place. Either way it comes after the real words.
-        val inline = out.firstOrNull { it.isExactLength }
-        while (out.size > MAX_CANDIDATES) out.removeAt(out.size - 1)
-        when {
-            inline == null -> {
-                val plain = defaultLetters(seq)
-                if (seen.add(plain)) out += Candidate(plain, LETTER_RANK, CandidateSource.LETTER, true)
-            }
-            inline !in out -> {
-                out.removeAt(out.size - 1)
-                out += inline
-            }
+        //    Every word of the typed length is kept — the strip scrolls, and a word the
+        //    user is looking for must never be cut for a likelier longer guess. Longer
+        //    completions fill what is left of MAX_CANDIDATES, with a few always kept.
+        val exactCount = out.count { it.isExactLength }
+        var completionRoom = maxOf(MIN_COMPLETIONS_SHOWN, MAX_CANDIDATES - exactCount)
+        out.retainAll { it.isExactLength || completionRoom-- > 0 }
+        if (out.none { it.isExactLength }) {
+            val plain = defaultLetters(seq)
+            if (seen.add(plain)) out += Candidate(plain, LETTER_RANK, CandidateSource.LETTER, true)
         }
         // 5. the literal digits, always available
-        out += Candidate(seq, Int.MIN_VALUE, CandidateSource.LITERAL)
+        if (seen.add(seq)) out += Candidate(seq, Int.MIN_VALUE, CandidateSource.LITERAL)
         return out
     }
 
@@ -551,7 +701,7 @@ class TrieEngine internal constructor(
         val completions = LinkedHashMap<String, Int>()
         for (trie in activeTries) {
             for (e in trie.completions(seq, MAX_COMPLETIONS)) {
-                if (!matchesLocks(e.word)) continue
+                if (!matchesLocks(e.word) || e.word in hidden) continue
                 completions[e.word] = maxOf(completions[e.word] ?: 0, e.weight)
             }
         }
@@ -628,7 +778,8 @@ class TrieEngine internal constructor(
             phraseTrie.reinforce(Keypad.encodeExtended(chosen.text), chosen.text, PHRASE_USE_DELTA, WEIGHT_CAP)
             lastCommitted = null
         } else {
-            learn(chosen.text)
+            // "@hello" teaches "hello".
+            learn(chosen.text.trimStart { !it.isLetterOrDigit() })
         }
         return chosen.text
     }
@@ -636,6 +787,10 @@ class TrieEngine internal constructor(
     override fun learn(text: String) {
         val word = normalise(text) ?: run { lastCommitted = null; return }
         if (!shouldLearn()) { lastCommitted = word; return }
+        // Only words the keyboard already knows are learned. Anything else — a typo, a
+        // name, a string of letters — is the user's to save with the ⊕ offer; learning
+        // it silently filled the dictionary with non-words.
+        if (!isLearnable(word)) { lastCommitted = null; return }
 
         Keypad.encode(word)?.let { encoded ->
             learned.noteWord(word, 1, USE_CAP)
@@ -644,8 +799,17 @@ class TrieEngine internal constructor(
             // retrieval order inside a node; the rank comes from usageBonus.
             tries.values.forEach { it.reinforce(encoded, word, LEARN_DELTA, WEIGHT_CAP) }
         }
-        lastCommitted?.let { learned.noteBigram(it, word, WEIGHT_CAP) }
+        lastCommitted?.takeIf(::isLearnable)?.let { learned.noteBigram(it, word, WEIGHT_CAP) }
         lastCommitted = word
+    }
+
+    /** A word in a bundled dictionary, or one the user has already taught or saved. */
+    private fun isLearnable(word: String): Boolean =
+        word !in hidden && (learned.unigrams.containsKey(word) || isDictionaryWord(word))
+
+    private fun isDictionaryWord(word: String): Boolean {
+        val encoded = Keypad.encode(word) ?: return false
+        return tries.values.any { it.isDictionaryWord(encoded, word) }
     }
 
     private fun shouldLearn(): Boolean =
@@ -657,6 +821,7 @@ class TrieEngine internal constructor(
         val previous = lastCommitted ?: return emptyList()
         val nexts = learned.bigrams[previous] ?: return emptyList()
         return nexts.entries
+            .filter { it.key !in hidden }
             .sortedByDescending { it.value }
             .take(MAX_NEXT_WORDS)
             .map { Candidate(it.key, it.value, CandidateSource.NEXT_WORD) }
@@ -695,6 +860,10 @@ class TrieEngine internal constructor(
         )
 
         private const val MAX_CANDIDATES = 12
+        /** Exact-length words fetched per dictionary — all of them, in practice. */
+        private const val MAX_EXACT = 200
+        /** Longer completions kept even when exact-length words fill the strip. */
+        private const val MIN_COMPLETIONS_SHOWN = 4
         /** Completions fetched per dictionary; the strip then keeps the best overall. */
         private const val MAX_COMPLETIONS = 8
         private const val MAX_PHRASES = 4

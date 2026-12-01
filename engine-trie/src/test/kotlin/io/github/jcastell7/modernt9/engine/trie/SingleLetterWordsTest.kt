@@ -15,13 +15,16 @@ import org.junit.Test
  * Letters that are words — "I" in English, "y" in Spanish — must climb the single-press
  * list as they are used, instead of staying stuck in keypad order.
  */
+/** Single letters the bundled dictionaries hold as words, at the bottom weight. */
+private const val SINGLE_LETTER_WORDS = "i\t1\na\t1\ny\t1\no\t1\ne\t1\nu\t1\n"
+
 class SingleLetterWordsTest {
 
     private lateinit var tmp: File
 
     private fun engine(lang: String = "en") = TrieEngine(object : EngineResources {
         override fun openAsset(path: String): InputStream? =
-            if (path.endsWith(".txt")) ByteArrayInputStream("the\t1000\n".toByteArray()) else null
+            if (path.endsWith(".txt")) ByteArrayInputStream("the\t1000\n$SINGLE_LETTER_WORDS".toByteArray()) else null
         override fun dataDir(): File = tmp
         override val languageTag = lang
     }).apply { initialize(); startSession(EditorContext()) }
@@ -89,7 +92,8 @@ class SingleLetterWordsTest {
 
     @Test fun `more use ranks higher`() {
         val e = engine()
-        repeat(2) { e.learn("h") }
+        e.userDictionary.add("h")                         // saved, so it can be learned
+        repeat(1) { e.learn("h") }
         repeat(5) { e.learn("i") }
         assertEquals(listOf("i", "h", "g"), letters(e, '4'))
     }
@@ -110,7 +114,7 @@ class SinglePressPinTest {
 
     private fun engine() = TrieEngine(object : EngineResources {
         override fun openAsset(path: String): InputStream? =
-            if (path.endsWith(".txt")) ByteArrayInputStream("the\t1000\n".toByteArray()) else null
+            if (path.endsWith(".txt")) ByteArrayInputStream("the\t1000\n$SINGLE_LETTER_WORDS".toByteArray()) else null
         override fun dataDir(): File = tmp
         override val languageTag = "en"
     }).apply { initialize(); startSession(EditorContext()) }

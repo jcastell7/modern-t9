@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -137,7 +138,7 @@ class UsageAndCompletionsTest {
 
     @Test fun `a learned word unknown to the dictionary is offered and climbs`() {
         val e = engine()
-        e.learn("zork")                                   // 9675, not in the dictionary
+        e.userDictionary.add("zork")                      // 9675, saved: not in the dictionary
         e.reset(); type(e, "zork")
         assertTrue(strip(e).contains("zork"))
         repeat(10) { e.learn("zork") }
@@ -147,8 +148,9 @@ class UsageAndCompletionsTest {
 
     @Test fun `single-letter words climb with use too`() {
         val e = engine()
-        repeat(2) { e.learn("v") }
-        repeat(5) { e.learn("u") }
+        // Neither is in this dictionary; saving them is what lets use be counted.
+        e.userDictionary.add("v"); e.learn("v")
+        e.userDictionary.add("u"); repeat(4) { e.learn("u") }
         e.reset(); e.onDigit('8')
         assertEquals(listOf("u", "v", "t"), strip(e).filter { it.length == 1 })
         assertEquals("u", e.composition().composing)
@@ -273,30 +275,38 @@ class NovelWordsTest {
         tmp = File.createTempFile("t9novel", "").apply { delete(); mkdirs() }
     }
 
-    @Test fun `a word committed by space that the dictionary lacks is listed`() {
+    @Test fun `a word committed by space that the dictionary lacks is NOT learned`() {
         val e = engine()
         "2222".forEach { e.onDigit(it) }                  // spells nothing known
         assertEquals("aaaa", e.commitInline())            // space commits the plain letters
+        assertTrue(e.userDictionary.novelWords().isEmpty())
+        assertTrue(e.userDictionary.entries().isEmpty())
+        assertFalse(e.isKnown("aaaa"))                    // so the save offer appears
+    }
+
+    @Test fun `a saved word is listed`() {
+        val e = engine()
+        e.userDictionary.add("aaaa")
         assertEquals(listOf("aaaa"), e.userDictionary.novelWords().map { it.word })
     }
 
     @Test fun `dictionary words are not listed however often they are used`() {
         val e = engine()
         repeat(9) { e.learn("word") }
-        e.learn("tomasito")
+        e.userDictionary.add("tomasito")
         assertEquals(listOf("tomasito"), e.userDictionary.novelWords().map { it.word })
         assertTrue(e.userDictionary.entries().any { it.word == "word" })   // still counted
     }
 
     @Test fun `the list survives a restart`() {
         val e = engine()
-        e.learn("tomasito"); e.close()
+        e.userDictionary.add("tomasito"); e.close()
         assertEquals(listOf("tomasito"), engine().userDictionary.novelWords().map { it.word })
     }
 
     @Test fun `removing a listed word empties the list and the predictions`() {
         val e = engine()
-        e.learn("tomasito")
+        e.userDictionary.add("tomasito")
         e.userDictionary.remove("tomasito")
         assertTrue(e.userDictionary.novelWords().isEmpty())
         e.reset(); "86627486".forEach { e.onDigit(it) }
@@ -336,7 +346,7 @@ class OneScaleTest {
 
     @Test fun `a learned word never used sits below a common dictionary word too`() {
         val e = engine()
-        e.learn("rapa")                                   // 7272, not in the dictionary
+        e.userDictionary.add("rapa")                      // 7272, saved: not in the dictionary
         assertEquals(listOf("papa", "rapa", "sasa"), strip(e))
     }
 

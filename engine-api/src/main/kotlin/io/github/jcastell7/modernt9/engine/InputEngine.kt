@@ -74,6 +74,20 @@ interface InputEngine : AutoCloseable {
     /** Append a digit ('2'..'9', and '0'/'1' if the engine assigns them meaning). */
     fun onDigit(digit: Char): Composition
 
+    /**
+     * Insert [digit] ('0'..'9') at the caret as a *literal* digit — the user wants the
+     * number itself, not a letter on that key.
+     *
+     * Unlike [onDigit] the position is fixed to the digit, so the composition can hold
+     * numbers and mixed tokens (`12345`, `abc123`, `2fa`) and still be matched against
+     * saved phrases by the keys pressed. Letters already composed are frozen as they are
+     * shown, so `hello` followed by a literal `2` becomes `hello2`.
+     *
+     * @return the updated composition, or null if the engine does not support literal
+     *   digits — the caller then types the digit directly.
+     */
+    fun onLiteralDigit(digit: Char): Composition? = null
+
     /** Delete the last pending digit. When nothing is pending, returns [Composition.Empty]. */
     fun onBackspace(): Composition
 
@@ -91,6 +105,17 @@ interface InputEngine : AutoCloseable {
      *   when nothing does, in which case the caller should treat the key as literal `@`.
      */
     fun onSymbolKey(): Composition?
+
+    /**
+     * Start a new token with [symbol] — `@` from the symbol key, `#` or `+` from the left
+     * strip — when nothing is being composed. The keys that follow are matched against
+     * saved phrases that start with the same symbol (`#trabajo`, `+15551234`) and
+     * otherwise predicted as an ordinary word after it.
+     *
+     * @return the composition, or null if unsupported or something is already composed;
+     *   the caller then types the symbol directly.
+     */
+    fun startWithSymbol(symbol: Char): Composition? = null
 
     /**
      * True when [text] is already known — present in the dictionary, learned, or saved
@@ -189,6 +214,25 @@ interface UserDictionary {
      */
     fun novelWords(): List<UserWord> = entries()
     fun clear()
+
+    /**
+     * Take [word] out of the predictions entirely, whatever its origin: a saved phrase is
+     * removed, a learned word is forgotten, and a word from the bundled dictionary — which
+     * cannot be edited — is hidden. Saving the word again ([add] / [addPhrase]) brings it
+     * back.
+     *
+     * @return true if anything changed.
+     */
+    fun delete(word: String): Boolean {
+        val phrase = removePhrase(word)
+        return remove(word) || phrase
+    }
+
+    /** Dictionary words hidden by [delete], so a settings screen can offer to restore them. */
+    fun hidden(): List<String> = emptyList()
+
+    /** Undo [delete] for a dictionary word. Returns true if it was hidden. */
+    fun restore(word: String): Boolean = false
 
     /**
      * Add a *phrase* — a token that is not a plain word: an email address, a URL, a

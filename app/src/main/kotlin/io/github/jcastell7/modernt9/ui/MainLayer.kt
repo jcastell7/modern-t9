@@ -48,6 +48,8 @@ fun MainLayer(
     shiftState: ShiftState,
     languageTag: String,
     predictionOn: Boolean,
+    /** A number-only field: the keys show and type their digits. */
+    numericField: Boolean,
     stripLetters: List<String>,
     /** The letter the word currently has at the strip's position — drawn in accent. */
     activeLetter: String?,
@@ -81,6 +83,7 @@ fun MainLayer(
                                 digit = digit,
                                 shiftState = shiftState,
                                 languageTag = languageTag,
+                                numericField = numericField,
                                 onAction = onAction,
                                 onLongPressKey = onLongPressKey,
                             )
@@ -134,7 +137,7 @@ fun MainLayer(
             }
         }
 
-        BottomRow(metrics, languageTag, onAction)
+        BottomRow(metrics, languageTag, numericField, onAction)
     }
 }
 
@@ -144,6 +147,7 @@ private fun LetterKey(
     digit: Char,
     shiftState: ShiftState,
     languageTag: String,
+    numericField: Boolean,
     onAction: (KeyAction) -> Unit,
     onLongPressKey: (List<String>) -> Unit,
 ) {
@@ -161,14 +165,16 @@ private fun LetterKey(
     }
     KeySurface(
         modifier = modifier,
-        label = face,
-        digit = digit.toString(),
-        labelSize = if (isAt) 26 else 24,
+        // In a number field the digit is what a tap types, so it is what the key shows.
+        label = if (numericField) digit.toString() else face,
+        digit = if (numericField) (if (isAt) "@" else letters) else digit.toString(),
+        labelSize = if (numericField) 28 else if (isAt) 26 else 24,
         onClick = {
             if (isAt) onAction(KeyAction.SymbolDigit) else onAction(KeyAction.Digit(digit))
         },
-        // A downward flick types the number itself, no mode switch needed.
-        onSwipeDown = { onAction(KeyAction.Literal(digit.toString())) },
+        // A downward flick types the number itself, no mode switch needed. It joins the
+        // word being composed, so numbers can be predicted like words.
+        onSwipeDown = { onAction(KeyAction.LiteralDigit(digit)) },
         onLongPress = {
             onLongPressKey(
                 if (isAt) listOf("@", "1", "&", "＠")
@@ -220,7 +226,12 @@ private fun SideStrip(
 }
 
 @Composable
-private fun BottomRow(metrics: KeyboardMetrics, languageTag: String, onAction: (KeyAction) -> Unit) {
+private fun BottomRow(
+    metrics: KeyboardMetrics,
+    languageTag: String,
+    numericField: Boolean,
+    onAction: (KeyAction) -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().height(metrics.bottomRowHeight),
         horizontalArrangement = Arrangement.Start,
@@ -250,13 +261,14 @@ private fun BottomRow(metrics: KeyboardMetrics, languageTag: String, onAction: (
                 modifier = Modifier.fillMaxSize(),
                 // The active language, shown where most keyboards show it. "EN·ES" means
                 // both dictionaries are offering candidates at once.
-                label = languageTag.uppercase().replace("+", "·"),
-                labelColor = T9Theme.textSecondary,
-                labelSize = 13,
-                digit = "0",
+                // In a number field the space bar types 0, so it says so.
+                label = if (numericField) "0" else languageTag.uppercase().replace("+", "·"),
+                labelColor = if (numericField) T9Theme.textPrimary else T9Theme.textSecondary,
+                labelSize = if (numericField) 28 else 13,
+                digit = if (numericField) null else "0",
                 onClick = { onAction(KeyAction.Space) },
                 // The space bar is the "0" key; a downward flick types the digit.
-                onSwipeDown = { onAction(KeyAction.Literal("0")) },
+                onSwipeDown = { onAction(KeyAction.LiteralDigit('0')) },
             )
         }
         KeySurface(

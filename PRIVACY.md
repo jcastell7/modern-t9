@@ -30,9 +30,10 @@ All of the following live in the app's private storage, which other apps cannot 
 
 | What | Where | Why |
 |---|---|---|
-| Words you have typed, with a count | `learned-words.tsv` | So your own vocabulary ranks higher |
+| Dictionary words you have used, and words you saved, with a count | `learned-words.tsv` | So your own vocabulary ranks higher |
 | Pairs of consecutive words | `learned-bigrams.tsv` | Next-word prediction |
-| Phrases you saved (emails, URLs) | `user-phrases.tsv` | So they can be typed from a few keys |
+| Phrases you saved (emails, URLs, numbers) | `user-phrases.tsv` | So they can be typed from a few keys |
+| Dictionary words you removed from the suggestions | `hidden-words.txt` | So they stay hidden |
 | Settings: chosen engine, language, keyboard size | app preferences | To remember your choices |
 
 These are ordinary text files. You can inspect them, and deleting them resets the
@@ -46,7 +47,10 @@ contains the words, how often each was used and when it was added — nothing el
 
 ### What is deliberately *not* learned
 
-The keyboard does not learn from:
+A word the dictionary does not know is **never stored automatically**. After you type
+one, the keyboard offers to save it (⊕); only if you tap that is it kept.
+
+The keyboard does not learn from, or offer to save anything typed in:
 
 - **Password fields** of any kind, including numeric PINs
 - **Number and phone-number fields**
@@ -125,7 +129,7 @@ analytics or tracking vendor.
   Because the dictionaries are excluded from backup, uninstalling really does remove
   them — there is no cloud copy to restore.
 - **Learned words and phrases only:** delete the three `.tsv` files listed above, or
-  clear the phrases from Settings → My phrases.
+  remove entries from Settings → My words.
 - **Clipboard history:** clear it from the clipboard pane, or simply close the keyboard.
 
 ## Children

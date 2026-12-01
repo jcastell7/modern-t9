@@ -5,6 +5,9 @@ import io.github.jcastell7.modernt9.engine.Candidate
 /** Everything the keyboard UI can ask the service to do. */
 sealed interface KeyAction {
     data class Digit(val digit: Char) : KeyAction
+
+    /** A key's digit itself (downward flick): composed as a literal digit when predicting. */
+    data class LiteralDigit(val digit: Char) : KeyAction
     data class SelectCandidate(val index: Int) : KeyAction
     data class NextWord(val candidate: Candidate) : KeyAction
 
@@ -36,6 +39,11 @@ sealed interface KeyAction {
     data class SaveNewWord(val word: String) : KeyAction
     data object DismissNewWord : KeyAction
 
+    /** Long-press on a suggestion: ask whether to delete it from the dictionary. */
+    data class RequestDelete(val text: String) : KeyAction
+    data class ConfirmDelete(val text: String) : KeyAction
+    data object CancelDelete : KeyAction
+
     // Editing pane (`arrows-view.png`)
     data class Cursor(val dx: Int, val dy: Int) : KeyAction
     data object SelectToggle : KeyAction
@@ -56,6 +64,9 @@ sealed interface KeyAction {
      */
     fun name(): String = when (this) {
         is Digit -> "Digit"
+        is LiteralDigit -> "LiteralDigit"
+        is RequestDelete -> "RequestDelete"
+        is ConfirmDelete -> "ConfirmDelete"
         is Literal -> "Literal(${text.length})"
         is Cursor -> "Cursor($dx,$dy)"
         is ShowLayer -> "ShowLayer($layer)"

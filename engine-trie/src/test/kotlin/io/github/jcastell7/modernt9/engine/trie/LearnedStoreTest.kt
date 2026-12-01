@@ -150,7 +150,7 @@ class AddedTimestampTest {
             override fun dataDir() = d
             override val languageTag = "en"
         }).apply { initialize(); startSession(io.github.jcastell7.modernt9.engine.EditorContext()) }
-        e.learn("zork")
+        e.userDictionary.add("zork")
         val w = e.userDictionary.novelWords().single()
         org.junit.Assert.assertEquals("zork", w.word)
         org.junit.Assert.assertTrue(w.addedAt > 0)

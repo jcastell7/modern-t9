@@ -110,6 +110,10 @@ internal class DigitTrie {
         return removed
     }
 
+    /** True when [word] is stored here as a dictionary entry, not one the user taught. */
+    fun isDictionaryWord(digits: String, word: String): Boolean =
+        find(digits)?.words?.firstOrNull { it.word == word }?.learned == false
+
     /** True when [word] is stored here and came from the user rather than the dictionary. */
     fun isLearned(digits: String, word: String): Boolean =
         find(digits)?.words?.firstOrNull { it.word == word }?.learned == true
