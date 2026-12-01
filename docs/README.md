@@ -8,7 +8,7 @@ tested and released.
 | | |
 |---|---|
 | **Application ID** | `io.github.jcastell7.modernt9` |
-| **Current version** | `1.0.4` (`versionCode 5`) |
+| **Current version** | `1.1.0` (`versionCode 6`) |
 | **Licence** | GPL-3.0-or-later. Dictionaries are CC BY-SA 4.0 |
 | **Languages** | English (US), Spanish (Latin America), or both at once |
 | **Platform** | Android 8.0+ (`minSdk 26`), `targetSdk`/`compileSdk 36` |
